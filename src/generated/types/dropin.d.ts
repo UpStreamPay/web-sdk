@@ -23,6 +23,7 @@ declare const Partners: {
 	readonly ancv: "ancv";
 	readonly axepta: "axepta";
 	readonly braintree: "braintree";
+	readonly bridge: "bridge";
 	readonly centralpay: "centralpay";
 	readonly checkout: "checkout";
 	readonly cofidis: "cofidis";
@@ -201,6 +202,8 @@ export interface MethodConfiguration {
 			 * so the value can reach the front as a string.
 			 */
 			pay_token_no_cvv?: boolean | "true" | "false";
+			/** Ogloba: `'true'` asks the buyer for the gift card CVV. Absent means no CVV. */
+			cvv_required?: boolean | "true" | "false";
 		};
 	};
 }
@@ -227,6 +230,11 @@ export type LegacyPaymentSession = {
 	};
 	/** Copied from the root of `widget.data`; absent on a V1 session. */
 	three_ds_settings?: ThreeDSSettings;
+	/**
+	 * Copied from the root of `widget.data`; absent on a V1 session. When `true`,
+	 * a token payment collects its CVV whatever `pay_token_no_cvv` says.
+	 */
+	allow_future_usage?: boolean;
 };
 export type ThreeDSSettings = {
 	vendor: "NETCETERA" | "PARTNER";
@@ -613,10 +621,22 @@ export interface MonitoringApiEventMessage<Event> {
 	platform?: MonitoringPlatform;
 	event: Event;
 }
+/** What a session's cold status means for loading the checkout. `unknown` means proceed as if usable. */
+export type ColdStatusOutcome = "usable" | "submitted" | "expired" | "terminated" | "invalid" | "unknown";
+export type ColdStatus = {
+	outcome: ColdStatusOutcome;
+	/** Orchestration's `status` or OnePay's `state`, as received. */
+	state?: string;
+	/** Orchestration's `expires_at` or OnePay's `expiration`, as received. Logged, not used for the outcome. */
+	expiresAt?: string;
+	/** Why the outcome is `unknown`: `timeout`, `network`, `http_<status>` or `unparseable`. */
+	reason?: "timeout" | "network" | "unparseable" | `http_${number}`;
+};
 export interface PaymentAPI {
 	env: Pick<APIEnv, "apiKey" | "paymentAPIRoot" | "entityId" | "target">;
 	readonly root: string;
 	setSessionId(id: string): void;
+	getColdStatus(timeoutMs?: number): Promise<ColdStatus>;
 	init<Logs = Record<never, never>>(data: ItemPayload): Promise<InitData<Logs>>;
 	initXPays<Logs = Record<never, never>>(data: ItemPayload): Promise<InitXPaysData<Logs>>;
 	init3DS<Logs = Record<never, never>>(data: ItemPayload): Promise<Init3DSData<Logs>>;
@@ -966,12 +986,6 @@ declare const Events: {
 	};
 	readonly pluginSourcesLoaded: {
 		readonly code: "pluginSourcesLoaded";
-		readonly topics: readonly [
-			"info"
-		];
-	};
-	readonly pluginIsIncompatibleWithInterface: {
-		readonly code: "pluginIsIncompatibleWithInterface";
 		readonly topics: readonly [
 			"info"
 		];
@@ -1331,6 +1345,13 @@ export declare interface HostedFormUIOptions {
 	brandLabels?: {
 		[key in CardScheme]?: string;
 	};
+	/**
+	 * Overlay drawn over the widget while a 3DS challenge runs in a popup (`hooks.delegate3DSChallenge`).
+	 * The overlay is shown only when all three texts are set.
+	 */
+	challengePopupText?: string;
+	challengePopupContinueLabel?: string;
+	challengePopupCloseLabel?: string;
 }
 declare const IntegrationTypes: {
 	readonly hostedForm: "hostedForm";
@@ -1383,12 +1404,16 @@ export declare type Options = {
 /**
  * SDK-agnostic partner error contract. `events.ts` must not know any specific
  * partner SDK's internals — the normalized `message` is the stable contract
- * consumers read; the raw partner error is carried opaquely in `originalError`.
+ * consumers read; the partner error is carried opaquely in `originalError`.
  */
 export declare interface PartnerErrorPayload {
 	/** Normalized, contextual message. The stable contract consumers read. */
 	message: string;
-	/** Raw partner SDK error. Opaque — debug only, never introspect its shape or cast it. */
+	/**
+	 * The partner SDK's error, for debugging. Opaque — never introspect its shape or cast it.
+	 * Hosts log it as is, so a plugin passes a copy without buyer data or tokens when the
+	 * partner's error carries them (Lyra: SDK-12807).
+	 */
 	originalError?: unknown;
 }
 declare class PartnerUI<Context extends PartnerUIContext<any, any>> extends LitElement {
@@ -1701,6 +1726,32 @@ declare class Theme {
 		"divider-bg": string;
 	};
 	static readonly defaultTheme: PartnerUIOptionsTheme;
+	/**
+	 * Default focus indicator, merged only when the merchant theme has no `input[':focus']`: a
+	 * merchant that themes its own focus keeps exactly what it set. An outline takes no room, so the
+	 * field keeps its size. The border colour change alone (#616e7c → #1f2933) is ~2.8:1, under the
+	 * 3:1 WCAG 1.4.11 asks of a focus indicator; the ring against the page background is well above.
+	 * `:valid` and `:invalid` repeat it because their rules come after `:focus` in the stylesheet and
+	 * would otherwise reset the outline width to the base 0px on a focused field; an unfocused field
+	 * gets `outline: none` from those same rules.
+	 */
+	static readonly focusRing: {
+		readonly input: {
+			readonly ":focus": {
+				readonly outlineStyle: "solid";
+				readonly outlineWidth: "2px";
+				readonly outlineColor: "#1f2933";
+			};
+			readonly ":valid": {
+				readonly outlineWidth: "2px";
+				readonly outlineColor: "#1f2933";
+			};
+			readonly ":invalid": {
+				readonly outlineWidth: "2px";
+				readonly outlineColor: "#ba2525";
+			};
+		};
+	};
 	private _currentTheme;
 	private readonly _setProperty;
 	constructor(_setProperty: Theme["_setProperty"], theme?: PartnerUIOptionsTheme);
@@ -1879,12 +1930,6 @@ export declare interface UnifiedEventPayload {
 		active?: string;
 	};
 	pluginExtraSourcesLoaded: Record<string, any> | null;
-	pluginIsIncompatibleWithInterface: {
-		partner: Partner;
-		method: Method;
-		interface: string;
-		fallBackInterface: string;
-	};
 	/** `code`/`reason` carry the rejecting `UnifiedError`, so the log says which check refused. */
 	pluginIsIncompatibleWithClient: {
 		partner: Partner;
@@ -2024,7 +2069,12 @@ export interface CardSchemeAsset {
 declare class ApiLogger extends FetchMonitoringAPI<PurseHeadlessCheckoutEventBusEvent<any>> {
 	constructor(env: EnvironmentTarget, apiKey: string, apiRoot?: string);
 }
-declare function buildPaymentElementAccessors(create: <I extends Interface>(inter: I) => I extends "form" ? PurseHeadlessCheckoutPaymentElement_2 : PurseHeadlessCheckoutHostedFields_2): {
+declare function buildPaymentElementAccessors(create: <I extends Interface>(inter: I) => I extends "form" ? PurseHeadlessCheckoutPaymentElement_2 : PurseHeadlessCheckoutHostedFields_2, monitoring?: {
+	partner: string;
+	method: string;
+	id?: string;
+	isToken?: boolean;
+}): {
 	getPaymentElement: (options?: Omit<Options, "hostedFields">) => PurseHeadlessCheckoutPaymentElement_2;
 	getHostedFields: (options?: HostedFieldsOptions) => PurseHeadlessCheckoutHostedFields_2;
 	getElementInstance: () => PurseHeadlessCheckoutPaymentElement_2 | PurseHeadlessCheckoutHostedFields_2 | undefined;
@@ -2048,6 +2098,7 @@ export declare type DisabledState = {
 export declare type DisabledStatePayload = {
 	METHOD_UNSTABLE: never;
 	TOKEN_INIT_FAILED: never;
+	TOKEN_BALANCE_PENDING: never;
 	PAYMENT_ELEMENT_FATAL_ERROR: never;
 	SUBMITTING: never;
 	PAYMENT_ELEMENT_RENDER_FAILED: never;
@@ -2105,6 +2156,9 @@ export declare interface Payment {
 		}) => Promise<void>;
 		submitPayment: (skipOnBeforeValidateHook?: boolean) => Promise<void>;
 		onSessionTerminated: () => void;
+		getSubmitPhase?: () => SubmitPhase;
+		/** Resolves once no submit is in flight. */
+		whenSubmitSettled?: () => Promise<void>;
 	};
 	mops: Readable<PurseHeadlessCheckoutPaymentItem[]>;
 	methods: Readable<PurseHeadlessCheckoutPaymentMethod[]>;
@@ -2117,11 +2171,15 @@ export declare interface Payment {
 	paymentSession: Readable<PaymentSession | null>;
 	session: PaymentSession;
 	walletSession: WalletSession | null;
-	setSession(session: LegacyPaymentSession): Promise<void>;
+	setSession(session: LegacyPaymentSession): Promise<UnpayableSessionState | undefined>;
 	onExpires(callback: () => void): () => void;
 	getMop(mop: Partial<PurseHeadlessCheckoutPaymentItemBase>): PurseHeadlessCheckoutPaymentItem | null;
 	deleteAllTokens(): Promise<void>;
 	deactivateMop(mop: PurseHeadlessCheckoutPaymentItemBase, reason: DisabledState): Promise<void>;
+	/** Bumped when a different session starts loading: an answer for an older one is stale. */
+	sessionGeneration: number;
+	/** The amount-driven disabled state an item would get against the current rest to pay. */
+	amountDisabledState(mop: PurseHeadlessCheckoutPaymentItemBase): DisabledState | null;
 	isSessionExpired(): boolean;
 }
 export declare type PaymentElementEventName = "fatalError" | "formValid" | "validationRequested" | "change" | "focus" | "modalIn" | "modalOut" | "blur" | "ready" | "keyup" | "keydown" | "partnerError";
@@ -2356,9 +2414,23 @@ declare class PurseHeadlessCheckout {
 	private constructor();
 	/* Excluded from this release type: init */
 	/**
+	 * For Purse products only, not part of the merchant API. Typed in the declarations because dropin
+	 * compiles against them, which `@internal` would strip, so `@hidden` keeps it out of the docs only.
+	 * Builds the instance without setting its sessions, so the wrapping product decides what a
+	 * failing first session means: dropin keeps an instance expired at load to show its expired screen.
+	 * Same parameters as {@link PurseHeadlessCheckout.init}.
+	 * @hidden
+	 */
+	static build(checkoutParams: PurseHeadlessCheckoutV2Params | PurseHeadlessCheckoutV1Params, hooks?: PurseHeadlessCheckoutHooks, apiPaths?: APIPaths, wrapper?: MonitoringWrapper): {
+		instance: PurseHeadlessCheckout;
+		paymentSession: PurseHeadlessCheckoutV1Params["paymentSession"];
+		walletSession?: OnePayWalletSession;
+	};
+	/**
 	 * Get the config from params
 	 * @param {PurseHeadlessCheckoutV2Params | PurseHeadlessCheckoutV1Params} checkoutParams - The checkoutParams data for initializing the checkout.
 	 * @param {APIPaths} apiPaths - dev purposes only to override the APi URL's
+	 * @hidden
 	 */
 	static getConfigFromParams(checkoutParams: PurseHeadlessCheckoutV2Params | PurseHeadlessCheckoutV1Params, apiPaths?: APIPaths): PurseHeadlessCheckoutV1Params & {
 		apiPaths: APIPaths | undefined;
@@ -2454,6 +2526,10 @@ declare class PurseHeadlessCheckout {
 	 * @throws
 	 * - {@link PurseHeadlessCheckoutError} `MISSING_SESSION` \
 	 * If the session is missing
+	 * - {@link PurseHeadlessCheckoutError} `EXPIRED_SESSION` \
+	 * If `sessionState` is `expired`
+	 * - {@link PurseHeadlessCheckoutError} `TERMINATED_SESSION` \
+	 * If `sessionState` is `terminated`
 	 * - {@link PurseHeadlessCheckoutError} `PAYMENT_NOT_FULFILLED_ON_SUBMIT` \
 	 * If submitting a payment not available for submission
 	 * - {@link PurseHeadlessCheckoutError} `POST_VALIDATE_FAILED` \
@@ -2589,6 +2665,12 @@ declare class PurseHeadlessCheckoutElement {
 	getInterface(): Interface | undefined;
 	wasEverReady(): boolean;
 	remove: () => void;
+	/**
+	 * The instance outlives its partner element: `buildPaymentElementAccessors` caches it and the next
+	 * `appendTo` / `render` mounts a fresh one. Anything this instance mirrors from the removed element
+	 * has to be cleared here, or the next mount starts from the previous one's state.
+	 */
+	protected resetElementState(): void;
 	setOptions(options?: Options): void;
 	hasUI(): boolean;
 	/**
@@ -2618,6 +2700,8 @@ declare class PurseHeadlessCheckoutElement {
 	 * @returns {Promise<boolean | CreditCardValidateUiResult>} A promise that resolves with true or the result of the validation
 	 */
 	validateUi(): Promise<boolean | CreditCardValidateUiResult>;
+	/** A handle kept across a refresh must not mount its item into a session that no longer has it. */
+	protected assertInCurrentSession(): void;
 	private clearListeners;
 }
 declare class PurseHeadlessCheckoutError extends Error {
@@ -2843,6 +2927,16 @@ declare const PurseHeadlessCheckoutErrors: {
 		message: string;
 		documentationLink: string;
 	};
+	readonly TERMINATED_SESSION: {
+		code: string;
+		message: string;
+		documentationLink: string;
+	};
+	readonly SESSION_CHANGE_DURING_SUBMIT: {
+		code: string;
+		message: string;
+		documentationLink: string;
+	};
 	readonly SESSION_ALREADY_SET: {
 		code: string;
 		message: string;
@@ -2875,7 +2969,9 @@ declare const PurseHeadlessCheckoutErrors: {
  */
 export declare interface PurseHeadlessCheckoutErrorsPayload {
 	EXPIRED_SESSION?: never;
+	TERMINATED_SESSION?: never;
 	SESSION_ALREADY_SET?: never;
+	SESSION_CHANGE_DURING_SUBMIT?: never;
 	MISSING_SESSION?: string;
 	MISSING_WALLET_SESSION?: never;
 	SET_WALLET_SESSION_FAILED?: Error;
@@ -3026,6 +3122,20 @@ export declare interface PurseHeadlessCheckoutEventPayload {
 	HEADLESS_CHECKOUT_METHOD_LOAN_SIM: {
 		partner: string;
 		method: string;
+		amount?: string;
+		currencyCode?: string;
+	};
+	/**
+	 * The SDK made a method, token or xpay unavailable. `cause` is the `DisabledStateCode`,
+	 * the one taxonomy shared with dropin. Never emitted for `SUBMITTING`, which is the UI
+	 * locking itself during a submit rather than a method becoming unusable (SDK-12470).
+	 */
+	HEADLESS_CHECKOUT_METHOD_DISABLED: {
+		partner: string;
+		method: string;
+		cause: string;
+		id?: string;
+		isSecondary?: boolean;
 	};
 	HEADLESS_CHECKOUT_METHOD_REGISTER: {
 		partner: string;
@@ -3061,6 +3171,12 @@ export declare interface PurseHeadlessCheckoutEventPayload {
 	HEADLESS_CHECKOUT_PAYMENT_ELEMENT_APPEND_TO: {
 		partner: string;
 		method: string;
+	};
+	/** A payment element was not mounted because `/validate` was already sent for this session (SDK-12461). */
+	HEADLESS_CHECKOUT_PAYMENT_ELEMENT_APPEND_TO_BLOCKED: {
+		partner: string;
+		method: string;
+		phase: "inFlight" | "spent";
 	};
 	HEADLESS_CHECKOUT_PAYMENT_ELEMENT_REMOVE: {
 		partner: string;
@@ -3108,6 +3224,13 @@ export declare interface PurseHeadlessCheckoutEventPayload {
 		has_redirection?: boolean;
 		/** Set when the failure came from a thrown error rather than from an API status. */
 		error_name?: string;
+		/** HTTP status, path, backend error code and Cloudflare ray id of a refused API call (`ApiError`). */
+		status?: number;
+		path?: string;
+		apiError?: string;
+		rayId?: string;
+		/** `/validate` answered under 400 with an unreadable body: the session is spent and the submit resolves. */
+		accepted?: boolean;
 	};
 	HEADLESS_CHECKOUT_PAYMENT_FULFILLED: {
 		isFulfilled: boolean;
@@ -3124,16 +3247,35 @@ export declare interface PurseHeadlessCheckoutEventPayload {
 	HEADLESS_CHECKOUT_REACTIVE_VALUE_SUBSCRIBE: {
 		variableName: string;
 	};
-	HEADLESS_CHECKOUT_READY: Record<never, never>;
-	HEADLESS_CHECKOUT_SECONDARY_TOKEN_REGISTER: Record<never, never>;
+	/** `url` and `action` hold the destination hostname only. */
+	HEADLESS_CHECKOUT_REDIRECTION: {
+		url?: string;
+		action?: string;
+		string_form?: true;
+		delegated: boolean;
+	};
+	/** The instance reached its first usable session. `durationMs` measures SDK init. */
+	HEADLESS_CHECKOUT_READY: {
+		paymentSessionId: string;
+		durationMs: number;
+	};
+	/** `saveToken` is a string, as it was before the 3.60.0 refactor, so history stays comparable. */
+	HEADLESS_CHECKOUT_SECONDARY_TOKEN_REGISTER: {
+		partner: string;
+		method: string;
+		tokenId?: string;
+		saveToken?: string;
+	};
 	HEADLESS_CHECKOUT_SECONDARY_TOKEN_REMOVE_FROM_SPLIT: {
 		partner: string;
 		method: string;
-		id?: string;
+		tokenId?: string;
 	};
+	/** `amount` is the amount the take policy actually applied, not the one requested. */
 	HEADLESS_CHECKOUT_SECONDARY_TOKEN_TAKE: {
 		partner: string;
 		method: string;
+		tokenId?: string;
 		amount?: number;
 	};
 	HEADLESS_CHECKOUT_SET_SESSION: {
@@ -3142,6 +3284,17 @@ export declare interface PurseHeadlessCheckoutEventPayload {
 		message?: string;
 		amount?: number;
 		nb_methods?: number;
+	};
+	/**
+	 * The session's cold status, read before any `/init` (SDK-12540). `INFO` when usable, `WARNING`
+	 * otherwise; `reason` says why an `unknown` one let the checkout proceed.
+	 */
+	HEADLESS_CHECKOUT_SESSION_COLD_STATUS: {
+		paymentSessionId: string;
+	} & ColdStatus;
+	/** `setSession` was refused because a submit is in flight. */
+	HEADLESS_CHECKOUT_SET_SESSION_BLOCKED: {
+		state: PurseHeadlessCheckoutSessionState;
 	};
 	HEADLESS_CHECKOUT_SET_WALLET_SESSION: {
 		walletSessionId: string;
@@ -3181,6 +3334,10 @@ export declare interface PurseHeadlessCheckoutEventPayload {
 		favorite: boolean;
 	};
 	HEADLESS_CHECKOUT_UNCAUGHT_ERROR: {
+		stack: string;
+		message?: string;
+	};
+	HEADLESS_CHECKOUT_UNCAUGHT_CROSS_ORIGIN_ERROR: {
 		stack: string;
 		message?: string;
 	};
@@ -3287,14 +3444,19 @@ declare class PurseHeadlessCheckoutHostedFields_2 extends PurseHeadlessCheckoutE
 	protected buildUI(): PursePartnerUI<any>;
 	setSelectedBrand(brand: CardScheme): void;
 	setOptions(options?: Options): void;
+	/**
+	 * A remounted card form starts from an empty brand state, like the first mount (SDK-12697). Left
+	 * as they were, these stores kept the removed form's card brand, and the stale `detectedBrands`
+	 * made the new form's first `supportedBrandsChanged` throw `BRAND_NOT_BELONGS_TO_DETECTED`.
+	 */
+	protected resetElementState(): void;
 	render(): void;
 }
 export declare interface PurseHeadlessCheckoutLoyaltyToken extends PurseHeadlessCheckoutTemporarySecondaryToken {
 	method: "loyaltycard";
 	/**
-	 * The total amount on the loyalty account.
-	 * This value will be at 0 until we've fetched its current value.
-	 * The fetching is done in parallel during the checkout creation to speed up the process.
+	 * The total amount on the loyalty account, from the `/init` answer of a token created with
+	 * `getSecondaryToken`.
 	 * The amount may differ from the balance. The balance represents the usable amount by the customer.
 	 */
 	totalBalance: Readable<number>;
@@ -3853,8 +4015,8 @@ export declare interface PurseHeadlessCheckoutSecondaryToken extends PurseHeadle
 	expiration_date: string | Date;
 	/**
 	 * The amount available for use on the card.
-	 * This value will be at 0 until we've fetched its current value.
-	 * The fetching is done in parallel during the checkout creation to speed up the process.
+	 * On a saved token it is 0 while `disabled` carries `TOKEN_BALANCE_PENDING`, and is set once the fetch
+	 * answers; it stays 0 when that fetch fails, and `disabled` then carries `TOKEN_INIT_FAILED`.
 	 */
 	balance: Readable<number>;
 	/**
@@ -4045,12 +4207,16 @@ declare class PursePayment implements Payment {
 		}) => Promise<void>;
 		submitPayment: (skipOnBeforeValidateHook?: boolean) => Promise<void>;
 		onSessionTerminated: () => void;
+		getSubmitPhase?: () => SubmitPhase;
+		whenSubmitSettled?: () => Promise<void>;
 	};
 	private _paymentSession;
 	private _walletSession;
 	private readonly _serverDateChecker;
 	api: PaymentAPI;
 	walletAPI: WalletAPI;
+	/** Bumped when a different session starts loading: an answer for an older one is stale. */
+	sessionGeneration: number;
 	paymentSplitter: PaymentSplitter;
 	readonly paymentSession: Writable<PaymentSession | null>;
 	mops: Writable<PurseHeadlessCheckoutPaymentItem[]>;
@@ -4076,10 +4242,18 @@ declare class PursePayment implements Payment {
 		}) => Promise<void>;
 		submitPayment: (skipOnBeforeValidateHook?: boolean) => Promise<void>;
 		onSessionTerminated: () => void;
+		getSubmitPhase?: () => SubmitPhase;
+		whenSubmitSettled?: () => Promise<void>;
 	});
 	get session(): PaymentSession;
 	get walletSession(): WalletSession | null;
-	setSession(session: LegacyPaymentSession): Promise<void>;
+	/**
+	 * A session past its date throws `EXPIRED_SESSION` before its cold status is read. The cold status
+	 * then throws the same for an expired or invalid session, and resolves with `submitted` or
+	 * `terminated` for one that is readable but not payable: no item is published, so nothing can
+	 * `/init` it.
+	 */
+	setSession(session: LegacyPaymentSession): Promise<UnpayableSessionState | undefined>;
 	setWalletSession(session: OnePayWalletSession): Promise<void>;
 	onExpires(callback: () => void): () => void;
 	getMop(mop: Partial<PurseHeadlessCheckoutPaymentItem>): PurseHeadlessCheckoutPaymentItem | null;
@@ -4087,6 +4261,7 @@ declare class PursePayment implements Payment {
 	deactivateMop(mop: PurseHeadlessCheckoutPaymentItem, reason: DisabledState): Promise<void>;
 	isSessionExpired(): boolean;
 	private updateMopDisabledState;
+	amountDisabledState(mop: PurseHeadlessCheckoutPaymentItemBase, primaryReach?: number): DisabledState | null;
 }
 export declare type RedirectionBasicParams = {
 	type: "redirection";
@@ -4128,9 +4303,9 @@ export declare type SecondaryInterface = "form" | "button";
  */
 export declare interface SecondarySpecificConfig {
 	/**
-	 * Does this method require a CVV?
+	 * Does this method require a CVV? `settings` are the method's experience settings from the session.
 	 */
-	requiresCVV: (pan: string) => boolean;
+	requiresCVV: (pan: string, settings?: MethodConfiguration["settings"]) => boolean;
 	/**
 	 * Validates the pan of the card.
 	 */
@@ -4193,6 +4368,13 @@ export declare interface SecondarySpecificConfig {
 	classifyInitError?: (initData: InitData) => PurseHeadlessCheckoutError | undefined;
 }
 export declare type SecondaryTakePolicy = "none" | "max";
+/**
+ * Where the checkout stands with its single `/validate` (SDK-12461): `inFlight` from `submitPayment()` until it
+ * settles, `spent` once `/validate` was accepted, `none` otherwise.
+ */
+export declare type SubmitPhase = "none" | "inFlight" | "spent";
+/** A session the cold status found readable but not payable (SDK-12540). */
+export declare type UnpayableSessionState = Extract<PurseHeadlessCheckoutSessionState, "submitted" | "terminated">;
 export declare interface WalletSession {
 	source: OnePayWalletSession$1;
 	id: string;
@@ -4200,35 +4382,85 @@ export declare interface WalletSession {
 	expirationDate: string;
 	ownerReference: string;
 }
-// Hand-written in place of dropin's zod types (no zod dependency here). Drop once bundle-types runs against a dropin release exporting plain types.
-export type DropinTheme = {
-	fontFamily?: "Roboto" | "Montserrat" | "Raleway" | "Inter" | "Noto Sans" | "Open Sans" | "Lato" | "Nunito" | "Work Sans";
+declare const FONT_FAMILIES: readonly [
+	"Roboto",
+	"Montserrat",
+	"Raleway",
+	"Inter",
+	"Noto Sans",
+	"Open Sans",
+	"Lato",
+	"Nunito",
+	"Work Sans"
+];
+declare const FONT_WEIGHTS: readonly [
+	"normal",
+	"bold",
+	"bolder",
+	"lighter",
+	"100",
+	"200",
+	"300",
+	"400",
+	"500",
+	"600",
+	"700",
+	"800",
+	"900"
+];
+declare const APPLE_BUTTON_STYLES: readonly [
+	"black",
+	"white",
+	"white-outline"
+];
+declare const GOOGLE_BUTTON_COLORS: readonly [
+	"black",
+	"white",
+	"default"
+];
+declare const REVOLUT_VARIANTS: readonly [
+	"dark",
+	"light",
+	"light-outlined"
+];
+export type DropinFontWeight = (typeof FONT_WEIGHTS)[number];
+export interface DropinTheme {
+	/** Ignored when `customFont` is set: the dropin texts then keep the page font. */
+	fontFamily?: (typeof FONT_FAMILIES)[number];
+	/**
+	 * Card fields only: the name of a font file provided to Purse in advance, and its family name. Wins over `fontFamily`.
+	 * Fields drawn in the page use the family too, so the page has to declare the font under the same name.
+	 */
+	customFont?: {
+		fontFamily: string;
+		fontSrc: string;
+	};
 	borderRadius?: string;
 	accentColor?: string;
 	text?: {
 		primaryColor?: string;
 		secondaryColor?: string;
 		fontSize?: string;
-		fontWeight?: "normal" | "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900";
+		fontWeight?: DropinFontWeight;
 	};
 	title?: {
 		color?: string;
 		fontSize?: string;
-		fontWeight?: "normal" | "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900";
+		fontWeight?: DropinFontWeight;
 	};
 	xpay?: {
 		apple?: {
-			buttonstyle?: "black" | "white" | "white-outline";
+			buttonstyle?: (typeof APPLE_BUTTON_STYLES)[number];
 		};
 		google?: {
-			buttonColor?: "black" | "white" | "default";
+			buttonColor?: (typeof GOOGLE_BUTTON_COLORS)[number];
 		};
 		revolut?: {
-			variant?: "dark" | "light" | "light-outlined";
+			variant?: (typeof REVOLUT_VARIANTS)[number];
 		};
 	};
-};
-interface DropinThemeIssue {
+}
+export interface DropinThemeIssue {
 	code: string;
 	path: (string | number)[];
 	message: string;
@@ -4319,12 +4551,15 @@ export interface DropinPrivateEventPayload {
 		reason: string;
 		error_type: string;
 	};
+	/** `trigger` separates the dropin's own pay button from the merchant's submitPayment(). */
 	DROPIN_CHECKOUT_SUBMIT_PAYMENT_CALLED: {
 		participants: string[];
+		trigger?: "button" | "api";
 	};
 	DROPIN_CHECKOUT_SUBMIT_PAYMENT_FAILED: {
-		reason: string;
-		error_type: string;
+		reason?: string;
+		error_type?: string;
+		trigger?: "button" | "api";
 	};
 	DROPIN_CHECKOUT_SUBMIT_PAYMENT_REDIRECT_TRIGGERED: {
 		trigger: string;
@@ -4405,6 +4640,10 @@ export interface DropinPrivateEventPayload {
 		reason: string;
 	};
 	DROPIN_CHECKOUT_UNCAUGHT_ERROR: {
+		stack: string;
+		message?: string;
+	};
+	DROPIN_CHECKOUT_UNCAUGHT_CROSS_ORIGIN_ERROR: {
 		stack: string;
 		message?: string;
 	};
@@ -4575,6 +4814,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -4632,14 +4872,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -4651,6 +4899,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -4668,10 +4917,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -4718,6 +4974,30 @@ declare const translationFiles: {
 			};
 			payButton: {
 				pay: string;
+			};
+			ancv: {
+				currentStatus: string;
+				actionRequired: string;
+				ancvNotice: string;
+				alreadyApplied: string;
+				emptyCardBalance: string;
+				connectAnotherAccount: string;
+				invalidCard: string;
+				ancv_one: string;
+				ancv_other: string;
+				panPlaceholder: string;
+				panInputLabel: string;
+				panRemainingDigits: string;
+				cvvPlaceholder: string;
+				cvvInputLabel: string;
+				cancel: string;
+				useCard: string;
+				applied_one: string;
+				applied_other: string;
+				limitReachedForPartnerAmount: string;
+				userActionTimeout: string;
+				userActionAborted: string;
+				userOtherTransactionPending: string;
 			};
 			edenred: {
 				edenred_one: string;
@@ -4809,6 +5089,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -4866,14 +5147,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -4885,6 +5174,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -4902,10 +5192,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -4952,6 +5249,30 @@ declare const translationFiles: {
 			};
 			payButton: {
 				pay: string;
+			};
+			ancv: {
+				currentStatus: string;
+				actionRequired: string;
+				ancvNotice: string;
+				alreadyApplied: string;
+				emptyCardBalance: string;
+				connectAnotherAccount: string;
+				invalidCard: string;
+				ancv_one: string;
+				ancv_other: string;
+				panPlaceholder: string;
+				panInputLabel: string;
+				panRemainingDigits: string;
+				cvvPlaceholder: string;
+				cvvInputLabel: string;
+				cancel: string;
+				useCard: string;
+				applied_one: string;
+				applied_other: string;
+				limitReachedForPartnerAmount: string;
+				userActionTimeout: string;
+				userActionAborted: string;
+				userOtherTransactionPending: string;
 			};
 			edenred: {
 				edenred_one: string;
@@ -5043,6 +5364,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -5100,14 +5422,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -5119,6 +5449,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -5136,10 +5467,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -5301,6 +5639,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -5358,14 +5697,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -5377,6 +5724,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -5394,10 +5742,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -5559,6 +5914,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -5616,14 +5972,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -5635,6 +5999,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -5652,10 +6017,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -5817,6 +6189,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -5874,14 +6247,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -5893,6 +6274,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -5910,10 +6292,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -6075,6 +6464,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -6132,14 +6522,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -6151,6 +6549,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -6168,10 +6567,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -6333,6 +6739,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -6390,14 +6797,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -6409,6 +6824,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -6426,10 +6842,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -6591,6 +7014,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -6648,14 +7072,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -6667,6 +7099,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -6684,10 +7117,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -6849,6 +7289,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -6906,14 +7347,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -6925,6 +7374,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -6942,10 +7392,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -7107,6 +7564,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -7164,14 +7622,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -7183,6 +7649,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -7200,10 +7667,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -7365,6 +7839,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -7422,14 +7897,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -7441,6 +7924,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -7458,10 +7942,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -7623,6 +8114,7 @@ declare const translationFiles: {
 				CB10XSANSFRAIS: string;
 				CB12X: string;
 				CB12XSANSFRAIS: string;
+				CB20X: string;
 				CB2X: string;
 				CB3X: string;
 				"CB3X-PAYBYLINK": string;
@@ -7680,14 +8172,22 @@ declare const translationFiles: {
 				holderInputLabel: string;
 				holderRequiredError: string;
 				holderFormatError: string;
+				explicitBrandText: string;
 				birthdateInputLabel: string;
 				birthdateRequiredError: string;
 				birthdateFormatError: string;
+				challengePopupText: string;
+				challengePopupContinueLabel: string;
+				challengePopupCloseLabel: string;
 				saveTokenLabel: string;
 				saveAccountLabel: string;
 			};
 			secondaries: {
 				title: string;
+				requiredFields: string;
+				remainingAmount: string;
+				remove: string;
+				balancePending: string;
 			};
 			primaries: {
 				paymentMethod: string;
@@ -7699,6 +8199,7 @@ declare const translationFiles: {
 				savedAccounts_other: string;
 				savedCards_one: string;
 				savedCards_other: string;
+				unavailable: string;
 			};
 			installments: {
 				financingCostWithAprc: string;
@@ -7716,10 +8217,17 @@ declare const translationFiles: {
 				sessionExpiredTitle: string;
 				sessionExpiredBody: string;
 				sessionTerminated: string;
+				sessionAlreadySubmitted: string;
+				sessionClosedBody: string;
 				today: string;
 				refreshSession: string;
 				refreshPageToTryAgain: string;
 				refreshSessionError: string;
+				submitPaymentError: string;
+				alertInfo: string;
+				alertWarning: string;
+				alertError: string;
+				loading: string;
 			};
 			giftCards: {
 				cardsAndPartner_one: string;
@@ -7856,6 +8364,11 @@ export type InitOptions = {
 	highlightMethods?: DropinHighlightMethod[];
 	hooks?: {
 		onRefreshSession?: () => PurseHeadlessCheckoutV1Params["paymentSession"] | string | void | Promise<PurseHeadlessCheckoutV1Params["paymentSession"] | string | void>;
+		/**
+		 * Shows the 3DS challenge of partners running it in-browser (Lyra, Axepta) in a popup instead of a
+		 * modal inside the checkout, falling back to the modal when the browser blocks the popup.
+		 */
+		delegate3DSChallenge?: boolean;
 	};
 };
 export type DropinConfig = {
@@ -7870,6 +8383,7 @@ declare class PurseDropin {
 	private readonly _remoteTheme;
 	private readonly _onRefreshSession?;
 	private _app?;
+	private readonly _submitFailure;
 	private readonly _eventBus;
 	private readonly _apiLogger;
 	isPaymentFulfilled: Readable<boolean>;
