@@ -998,6 +998,30 @@ export interface SecureFieldsClient {
 	 */
 	setSelectedBrand: (brand: Brand) => void;
 	/**
+	 * Moves keyboard focus into a field.
+	 *
+	 * The input lives in a cross-origin iframe, so a `<label for>` on your page cannot reach it, and in
+	 * hosted fields mode the SDK does not move focus for you after a rejected submit. Use this for both:
+	 * focus the field when its label is clicked, and focus the first invalid field after `submit()`
+	 * rejects. Hosted form mode already does the latter itself.
+	 *
+	 * Call it after the `ready` event: before that the frame is not listening yet.
+	 *
+	 * @param field - `'cardNumber'`, `'cvv'`, `'expDate'` or `'holderName'`.
+	 * @throws SecureFieldsErrors.FIELDS_NOT_RENDERED If the fields have not been rendered yet.
+	 * @throws SecureFieldsErrors.INSTANCE_DESTROYED If the instance has been destroyed.
+	 * @throws SecureFieldsErrors.NOT_SUPPORTED_FIELD If the field is not part of this form.
+	 * @example
+	 * ```ts
+	 * document.querySelector('#card-number-label').addEventListener('click', () => {
+	 *   secureFields.focus('cardNumber');
+	 * });
+	 * ```
+	 *
+	 * @see {@link SecureFieldsErrors}
+	 */
+	focus: (field: PublicFrameName) => void;
+	/**
 	 * Registers an event listener for the specified event.
 	 */
 	on<K extends SecureFieldsEvents>(event: K, callback: (data: SecureFieldsEventsPayload[K]) => void): void;
@@ -1406,6 +1430,22 @@ export declare const threeDSFingerprint: (options: ThreeDSFingerprintOptions) =>
  * endpoint answers with a page that posts the completion. `resolveAfterLoads` waits for the iframe to
  * navigate instead, for a provider whose result page posts nothing.
  *
+ * ### Accessibility
+ *
+ * The SDK names the iframe from `title` (`'3D Secure authentication'` by default) and, when the frame
+ * is removed while it holds focus, gives focus back to what had it before the call, else to the
+ * container. The rest is yours:
+ * - Pass `title` in the checkout's language, and give the container a visible heading, e.g.
+ *   "Verify your payment".
+ * - Move focus into the challenge once it is shown, e.g. on the first `onLoad` — it fires on every navigation. With `keepFrame: true`, or
+ *   with focus parked outside the frame, restoring it at the end is yours too.
+ * - Announce loading, success and expiry in a `role="status"` region.
+ * - In a modal: `role="dialog"`, `aria-modal="true"`, focus trapped inside, and Escape calling
+ *   `abort()` on the controller behind `signal`.
+ * - Warn the cardholder before `timeoutMs` runs out: it cannot be extended once started.
+ * - The ACS page inside the frame is the bank's: declare it as third-party content in your
+ *   accessibility statement.
+ *
  * Note the challenge outcome is authoritative **server-side**. Whatever this resolves with, confirm
  * the payment through your backend before fulfilling: an abandoned or timed-out challenge is settled
  * server-side too, so `status: 'timeout'` does not mean the payment failed.
@@ -1511,6 +1551,35 @@ export declare const getBrowserData: () => ThreeDSBrowserData;
  */
 export declare const toPaymentBrowserNode: (data?: ThreeDSBrowserData) => PaymentBrowserNode;
 /**
+ * Advanced flow only: with no client session the gateway cannot read the payment amount, so network-token
+ * mode needs it. `amount` is in minor units, and must not be below the payment created afterwards.
+ *
+ * @category 3DS
+ */
+export type ThreeDSAdvancedNetworkToken = {
+	networkToken?: boolean;
+	amount: number;
+	currency: string;
+} | {
+	networkToken?: false;
+	amount?: never;
+	currency?: never;
+};
+/**
+ * What {@link threeDSSavedCard} resolves with.
+ *
+ * @category 3DS
+ */
+export interface ThreeDSSavedCardResult extends Required<ThreeDSSubmitData> {
+	/**
+	 * `true` when the 3DS and the payment run on the card's network token: ask for no CVV. `false` when the
+	 * card was versioned on its card number (network token not asked, not eligible, or timed out while the
+	 * card number is still usable): the payment goes on the card number, with the CVV rule of a card
+	 * without network token.
+	 */
+	network_token_used: boolean;
+}
+/**
  * The saved card, and its owner: the client session (session flow), or the entity and customer
  * sent in `POST /v2/payments` (advanced flow).
  *
@@ -1520,15 +1589,22 @@ export type ThreeDSSavedCardOptions = ({
 	/** The oneWallet token `id` (a UUID), never its `value`. */
 	walletTokenId: string;
 	clientSessionId: string;
+	/**
+	 * Version on the card's network token rather than its card number. Set it when the saved card
+	 * has an available network token and its protocol has `settings.network_token`.
+	 */
+	networkToken?: boolean;
 	entityId?: never;
 	customerReference?: never;
-} | {
+	amount?: never;
+	currency?: never;
+} | ({
 	/** The oneWallet token `id` (a UUID), never its `value`. */
 	walletTokenId: string;
 	entityId: string;
 	customerReference: string;
 	clientSessionId?: never;
-}) & {
+} & ThreeDSAdvancedNetworkToken)) & {
 	/** Gateway api key, the one passed to `initSecureFields`. */
 	apiKey?: string;
 	signal?: AbortSignal;
@@ -1539,26 +1615,44 @@ export type ThreeDSSavedCardOptions = ({
  * Send the returned `three_ds_server_trans_id` in the payment call, with {@link getBrowserData}.
  * The challenge, if any, is {@link threeDSChallenge}.
  *
+ * With `networkToken`, the versioning expires after 12 minutes: a payment created later gets a 400
+ * `urn:eu.purse:threeds:version-again`, so call `threeDSSavedCard` again and retry the payment.
+ *
  * @throws SdkError
  *
  * | Error Code                 | When                                                             |
  * |----------------------------|------------------------------------------------------------------|
  * | THREEDS_CARD_NOT_ELIGIBLE  | The gateway will not authenticate this card: offer the card form. Do not retry. |
  * | THREEDS_VERSIONING_FAILED  | Any other versioning failure. `additionalPayload` carries `status` and `type`. |
+ * |                            | With `networkToken`, a 503 `urn:eu.purse:service-unavailable` means the card number is disabled and its network token is unavailable for now: show a generic error or the card form. |
  *
  * @example Session flow
  * ```ts
- * const { three_ds_server_trans_id } = await threeDSSavedCard({
+ * const { three_ds_server_trans_id, network_token_used } = await threeDSSavedCard({
  *   walletTokenId,
  *   clientSessionId,
  *   apiKey,
+ *   networkToken: true, // the card has an available network token
+ * });
+ * ```
+ *
+ * @example Advanced flow, on the network token
+ * ```ts
+ * const { three_ds_server_trans_id, network_token_used } = await threeDSSavedCard({
+ *   walletTokenId,
+ *   entityId,
+ *   customerReference,
+ *   apiKey,
+ *   networkToken: true,
+ *   amount: 4299, // minor units, at least the amount of the payment created afterwards
+ *   currency: 'EUR',
  * });
  * ```
  *
  * @see {@link SecureFieldsErrors}
  * @category 3DS
  */
-export declare function threeDSSavedCard(options: ThreeDSSavedCardOptions): Promise<Required<ThreeDSSubmitData>>;
+export declare function threeDSSavedCard(options: ThreeDSSavedCardOptions): Promise<ThreeDSSavedCardResult>;
 /**
  * @function
  * Initializes the Secure Fields SDK with the provided tenant ID and configuration.
