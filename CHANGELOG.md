@@ -35,6 +35,20 @@
 
 
 
+## [0.12.0](https://github.com/UpStreamPay/web-sdk/compare/v0.11.0...v0.12.0) (2026-12-07)
+
+
+### Features
+
+* **dropin:** sync references v0.20.0 ([#129](https://github.com/UpStreamPay/web-sdk/issues/129)) ([0c8eb61](https://github.com/UpStreamPay/web-sdk/commit/0c8eb611e0ce03359ed9c88d2d56c38dfad5324d))
+* **headless-checkout:** sync references v3.78.0 ([#128](https://github.com/UpStreamPay/web-sdk/issues/128)) ([16eede8](https://github.com/UpStreamPay/web-sdk/commit/16eede819a09cbe085ce5ddb377d91985f74e3b7))
+* **securefields-js-sdk:** sync references 1.10.0 ([#122](https://github.com/UpStreamPay/web-sdk/issues/122)) ([bda99a5](https://github.com/UpStreamPay/web-sdk/commit/bda99a5171cf3a7df3c5807a716395f8d57f3b41))
+
+
+### Bug Fixes
+
+* **types:** type the 3DS helpers on the loadSecureFields module SDK-12711 ([#126](https://github.com/UpStreamPay/web-sdk/issues/126)) ([9bd2b31](https://github.com/UpStreamPay/web-sdk/commit/9bd2b3140c451714a159fa008292451a4abbf6b2))
+
 ## [0.11.0](https://github.com/UpStreamPay/web-sdk/compare/v0.10.2...v0.11.0) (2026-10-27)
 
 
