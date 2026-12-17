@@ -35,6 +35,13 @@
 
 
 
+## [0.12.1](https://github.com/UpStreamPay/web-sdk/compare/v0.12.0...v0.12.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **deps:** bump vite to 8.4.4 for CVE-2026-140097 ([#146](https://github.com/UpStreamPay/web-sdk/issues/146)) ([738f972](https://github.com/UpStreamPay/web-sdk/commit/738f9727cfcacdd98df3996c68523c279bcc48be))
+
 ## [0.12.0](https://github.com/UpStreamPay/web-sdk/compare/v0.11.0...v0.12.0) (2026-12-07)
 
 
